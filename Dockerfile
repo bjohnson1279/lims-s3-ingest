@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM node:22-bookworm-slim
+FROM node:24-bookworm-slim
 
 # Prisma's query engine needs OpenSSL at runtime.
 RUN apt-get update -y && apt-get install -y --no-install-recommends openssl ca-certificates \

@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "description": "Event-driven S3 -> SQS laboratory ingestion engine with idempotency, sequencer guards and OCC",
   "scripts": {
     "prisma:generate": "prisma generate",
@@ -16,7 +19,7 @@
     "zod": "^3.23.8"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^24.0.0",
     "@types/stream-json": "^1.7.8",
     "prisma": "^6.0.0",
     "typescript": "^5.6.0",
