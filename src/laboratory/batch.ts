@@ -11,12 +11,13 @@ export type BatchStatus = "PENDING_INGESTION" | "PARSING" | "VALIDATED" | "FAILE
  *          |                |            |
  *          +----------------+------------+--> FAILED --> PARSING (operator/DLQ replay)
  *
+ * PARSING --> PARSING is a takeover from a worker that died mid-parse.
  * COMPLETED is terminal. PARSING doubles as the soft "ownership" marker: because the
  * PENDING/FAILED -> PARSING step is itself an OCC write, exactly one worker can claim a batch.
  */
 const ALLOWED: Readonly<Record<BatchStatus, readonly BatchStatus[]>> = {
   PENDING_INGESTION: ["PARSING", "FAILED"],
-  PARSING: ["VALIDATED", "FAILED"],
+  PARSING: ["PARSING", "VALIDATED", "FAILED"],
   VALIDATED: ["COMPLETED", "FAILED"],
   FAILED: ["PARSING"],
   COMPLETED: [],
@@ -35,6 +36,7 @@ export interface BatchSnapshot {
   status: BatchStatus;
   version: number;
   metadata: JsonObject;
+  updatedAt: Date;
 }
 
 /**
@@ -47,7 +49,10 @@ export interface BatchRepository {
   /** Get-or-create; safe under concurrent creation (unique batchNumber). */
   createPending(batchNumber: string, metadata: JsonObject): Promise<BatchSnapshot>;
   transition(snapshot: BatchSnapshot, to: BatchStatus, metadataPatch?: JsonObject): Promise<BatchSnapshot>;
-  /** Upserts all samples AND moves the batch to `to` in ONE transaction (all-or-nothing). */
+  /**
+   * Upserts all samples AND moves the batch to `to` in ONE transaction (all-or-nothing).
+   * Throws SampleOwnershipError if a sample code already belongs to another batch.
+   */
   commitSamples(
     snapshot: BatchSnapshot,
     samples: readonly SampleInput[],

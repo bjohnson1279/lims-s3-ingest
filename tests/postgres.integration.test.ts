@@ -5,7 +5,7 @@ import { IngestWorker } from "../src/engine/ingestWorker";
 import { PrismaIdempotencyStore, type S3Notification } from "../src/ingestion/idempotency";
 import { PrismaLedgerStore } from "../src/ingestion/ledger";
 import { PrismaBatchRepository } from "../src/laboratory/prismaBatchRepository";
-import { InvalidTransitionError, OccCollisionError } from "../src/shared/errors";
+import { InvalidTransitionError, OccCollisionError, SampleOwnershipError } from "../src/shared/errors";
 import { MemoryObjectSource, makePayload } from "./support/memory";
 
 /** Runs only when DATABASE_URL points at a migrated Postgres (docker compose provides one). */
@@ -147,14 +147,58 @@ describe.skipIf(!enabled)("Postgres integration", () => {
       await expect(repo.transition(batch, "COMPLETED")).rejects.toThrow(InvalidTransitionError);
     });
 
-    // Known bug: see the note in ingestWorker.failures.test.ts about `it.fails`.
-    it.fails("does not overwrite results of a sample that belongs to another batch", async () => {
+    it("rejects a sample code owned by another batch, writing nothing", async () => {
       await repo.commitSamples(await claim("BATCH-A"), [row("SHARED", { ct: 1 })], "VALIDATED");
-      await repo.commitSamples(await claim("BATCH-B"), [row("SHARED", { ct: 99 })], "VALIDATED").catch(() => undefined);
+      const second = await claim("BATCH-B");
 
-      const stored = await prisma.sample.findUniqueOrThrow({ where: { sampleCode: "SHARED" } });
-      expect(stored.results).toEqual({ ct: 1 });
+      await expect(repo.commitSamples(second, [row("NEW"), row("SHARED", { ct: 99 })], "VALIDATED")).rejects.toThrow(
+        SampleOwnershipError,
+      );
+
+      expect(await prisma.sample.findMany({ select: { sampleCode: true, results: true } })).toEqual([
+        { sampleCode: "SHARED", results: { ct: 1 } },
+      ]);
+      expect(await repo.findByBatchNumber("BATCH-B")).toEqual(second);
     });
+
+    it("gives a sample code to exactly one of two batches racing for it", async () => {
+      const batches = await Promise.all(["BATCH-A", "BATCH-B"].map(claim));
+      const results = await Promise.allSettled(
+        batches.map((b) => repo.commitSamples(b, [row("SHARED", { by: b.batchNumber })], "VALIDATED")),
+      );
+
+      const winner = batches[results.findIndex((r) => r.status === "fulfilled")]!;
+      const lost = results.filter((r) => r.status === "rejected");
+      expect(lost).toHaveLength(1);
+      expect(lost[0]!.reason).toBeInstanceOf(SampleOwnershipError);
+      expect(await prisma.sample.findMany({ select: { batchId: true, results: true } })).toEqual([
+        { batchId: winner.id, results: { by: winner.batchNumber } },
+      ]);
+    });
+
+    it("lets a batch update its own samples", async () => {
+      const first = await repo.commitSamples(await claim("BATCH-A"), [row("S-1", { ct: 1 })], "VALIDATED");
+      const again = await repo.transition(await repo.transition(first, "FAILED"), "PARSING");
+      await repo.commitSamples(again, [row("S-1", { ct: 2 })], "VALIDATED");
+
+      expect(await prisma.sample.findMany({ select: { results: true, version: true } })).toEqual([
+        { results: { ct: 2 }, version: 2 },
+      ]);
+    });
+  });
+
+  it.each(["PARSING", "VALIDATED"] as const)("finishes a batch stuck in %s for longer than the lease", async (status) => {
+    const { worker, objects } = build();
+    await prisma.sampleBatch.create({
+      data: { batchNumber: "BATCH-STUCK", status, updatedAt: new Date(Date.now() - 3_600_000) },
+    });
+    const n = notif("incoming/stuck.json", "1");
+    objects.put(n, makePayload("BATCH-STUCK"));
+
+    await worker.process(n);
+
+    const batch = await prisma.sampleBatch.findUniqueOrThrow({ where: { batchNumber: "BATCH-STUCK" } });
+    expect(batch.status).toBe("COMPLETED");
   });
 
   describe("PrismaLedgerStore", () => {

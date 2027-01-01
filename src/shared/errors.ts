@@ -36,10 +36,34 @@ export class InvalidTransitionError extends Error {
   }
 }
 
+/** Another worker took the batch over after this one overran its lease. */
+export class BatchTakenOverError extends Error {
+  constructor(batchNumber: string) {
+    super(`Batch ${batchNumber} was taken over by another worker`);
+    this.name = "BatchTakenOverError";
+  }
+}
+
 export class InvalidSequencerError extends Error {
   constructor(value: string) {
     super(`Invalid S3 sequencer (expected non-empty hex): "${value}"`);
     this.name = "InvalidSequencerError";
+  }
+}
+
+/** The object body could not be read to the end. Says nothing about whether its bytes are valid. */
+export class ObjectReadError extends Error {
+  constructor(cause: unknown) {
+    super(`Could not read object body: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    this.name = "ObjectReadError";
+  }
+}
+
+/** A sample code in the payload already belongs to a different batch. */
+export class SampleOwnershipError extends Error {
+  constructor(sampleCode: string, batchNumber: string) {
+    super(`Sample "${sampleCode}" in batch ${batchNumber} already belongs to another batch`);
+    this.name = "SampleOwnershipError";
   }
 }
 
