@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: bjohnson1279/ci-workflows/.github/workflows/node-ci.yml@main
+    uses: bjohnson1279/ci-workflows/.github/workflows/node-ci.yml@v1
     with:
       postgres: true
       setup-command: npx prisma generate && npm run prisma:validate && npx prisma migrate deploy
