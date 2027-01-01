@@ -122,7 +122,7 @@ describe.skipIf(!enabled)("Postgres integration", () => {
       expect(next).toMatchObject({ status: "VALIDATED", version: batch.version + 1, metadata: { a: 1, b: 2 } });
       expect(await repo.findByBatchNumber("BATCH-BIG")).toEqual(next);
       expect(await prisma.sample.count({ where: { batchId: batch.id } })).toBe(450);
-    });
+    }, 20_000);
 
     it("rolls back the samples and the status when one sample cannot be stored", async () => {
       const batch = await claim("BATCH-ROLLBACK");

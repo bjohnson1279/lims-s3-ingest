@@ -6,11 +6,11 @@ export const MAX_SAMPLES_PER_BATCH = 50_000;
 const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() =>
   z.union([
     z.string(),
-    z.number().finite(),
+    z.number(),
     z.boolean(),
     z.null(),
     z.array(jsonValueSchema),
-    z.record(jsonValueSchema),
+    z.record(z.string(), jsonValueSchema),
   ]),
 );
 
@@ -18,11 +18,24 @@ export const batchNumberSchema = z
   .string()
   .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/, "batchNumber must be 3-64 chars of [A-Za-z0-9_-]");
 
+const isoDatetime = z.iso.datetime({ offset: true });
+
+/** Also accepts a time without seconds and an offset without a colon, which zod 4 alone rejects. */
+const timestampSchema = z
+  .string()
+  .refine(
+    (value) =>
+      isoDatetime.safeParse(
+        value.replace(/(T\d{2}:\d{2})(?=Z|[+-])/, "$1:00").replace(/(T.*[+-]\d{2})(\d{2})$/, "$1:$2"),
+      ).success,
+    "Invalid datetime",
+  );
+
 export const ingestionHeaderSchema = z
   .object({
     batchNumber: batchNumberSchema,
     sourceInstrument: z.string().trim().min(1).max(128),
-    timestamp: z.string().datetime({ offset: true }),
+    timestamp: timestampSchema,
   })
   .strict();
 
@@ -30,7 +43,7 @@ export const sampleSchema = z
   .object({
     sampleCode: z.string().trim().min(1).max(64),
     assayType: z.string().trim().min(1).max(64),
-    results: z.record(jsonValueSchema),
+    results: z.record(z.string(), jsonValueSchema),
   })
   .strict();
 
@@ -45,7 +58,7 @@ export const ingestionPayloadSchema = ingestionHeaderSchema.extend({
       samples.forEach((s, index) => {
         if (seen.has(s.sampleCode)) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: "custom",
             path: [index, "sampleCode"],
             message: `Duplicate sampleCode "${s.sampleCode}"`,
           });

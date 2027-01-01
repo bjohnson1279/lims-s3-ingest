@@ -62,6 +62,30 @@ describe("parseIngestionPayload", () => {
     expect(ingestionPayloadSchema.safeParse(body).success).toBe(false);
   });
 
+  const full = JSON.stringify(doc());
+  it.each([
+    ["the header", full.replace('"batchNumber":"BATCH-1"', '"__proto__":{"batchNumber":"BATCH-1"}')],
+    ["a sample", full.replace('"sampleCode":"S-1"', '"__proto__":{"sampleCode":"S-1"}')],
+  ])("does not take fields from a __proto__ key in %s", async (_name, body) => {
+    const err = await rejection(body);
+    expect(err.code).toBe("SCHEMA_VIOLATION");
+    expect(err.message).toContain("__proto__");
+  });
+
+  it.each(["2026-11-09T12:00Z", "2026-11-09T12:00:00.123456Z", "2026-11-09T12:00:00+05:30", "2026-11-09T12:00+0530"])(
+    "accepts the timestamp %s unchanged",
+    async (timestamp) => {
+      expect((await parse(doc({ timestamp }))).timestamp).toBe(timestamp);
+    },
+  );
+
+  it.each(["2026-02-30T12:00:00Z", "2026-11-09T25:00Z", "2026-11-09", "2026-11-09T12:00:00+05"])(
+    "rejects the timestamp %s",
+    async (timestamp) => {
+      expect((await rejection(doc({ timestamp }))).code).toBe("SCHEMA_VIOLATION");
+    },
+  );
+
   it("rejects duplicate codes that differ only by whitespace, like the full-document schema", async () => {
     const body = doc({ samples: [sample("S-1"), sample(" S-1")] });
     expect((await rejection(body)).code).toBe("DUPLICATE_SAMPLE");
@@ -102,7 +126,6 @@ describe("parseIngestionPayload", () => {
     expect(source.destroyed).toBe(true);
   });
 
-  const full = JSON.stringify(doc());
   it.each([
     ["an empty body", ""],
     ["a body cut off inside a sample", full.slice(0, -8)],
