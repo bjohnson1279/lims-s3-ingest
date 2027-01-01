@@ -1,7 +1,7 @@
 import { Transform, pipeline, type Readable, type TransformCallback } from "node:stream";
 import { parser } from "stream-json";
 import Assembler from "stream-json/Assembler";
-import { PayloadValidationError } from "../shared/errors";
+import { ObjectReadError, PayloadValidationError } from "../shared/errors";
 import {
   MAX_SAMPLES_PER_BATCH,
   batchNumberSchema,
@@ -42,6 +42,15 @@ class ByteLimit extends Transform {
   }
 }
 
+/** Tags failures of the source itself, so they are not mistaken for bad JSON further down the pipeline. */
+async function* readBody(source: Readable): AsyncGenerator<Buffer | string> {
+  try {
+    yield* source;
+  } catch (err) {
+    throw new ObjectReadError(err);
+  }
+}
+
 /**
  * Streams the S3 object body through a SAX-style tokenizer and validates incrementally.
  *
@@ -64,7 +73,7 @@ export async function parseIngestionPayload(
 ): Promise<IngestionPayload> {
   // streamKeys/streamValues=false => only packed tokens (keyValue, stringValue, ...) are emitted.
   const tokenizer = parser({ streamKeys: false, streamValues: false });
-  pipeline(source, new ByteLimit(limits.maxBytes), tokenizer, () => undefined);
+  pipeline(readBody(source), new ByteLimit(limits.maxBytes), tokenizer, () => undefined);
 
   const header: Record<string, unknown> = {};
   const samples: SampleInput[] = [];
@@ -149,7 +158,7 @@ export async function parseIngestionPayload(
   } catch (err) {
     tokenizer.destroy();
     source.destroy();
-    if (err instanceof PayloadValidationError) throw err;
+    if (err instanceof PayloadValidationError || err instanceof ObjectReadError) throw err;
     throw new PayloadValidationError(
       `Malformed JSON: ${err instanceof Error ? err.message : String(err)}`,
       "MALFORMED_JSON",

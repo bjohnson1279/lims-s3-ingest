@@ -1,5 +1,5 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
-import { OccCollisionError } from "../shared/errors";
+import { OccCollisionError, SampleOwnershipError } from "../shared/errors";
 import type { JsonObject } from "../shared/json";
 import type { SampleInput } from "../ingestion/validator";
 import { assertTransition, type BatchRepository, type BatchSnapshot, type BatchStatus } from "./batch";
@@ -48,12 +48,20 @@ export class PrismaBatchRepository implements BatchRepository {
         for (let i = 0; i < samples.length; i += SAMPLE_CHUNK) {
           for (const s of samples.slice(i, i + SAMPLE_CHUNK)) {
             const results = s.results as Prisma.InputJsonObject;
-            await tx.sample.upsert({
-              where: { sampleCode: s.sampleCode },
-              // `update` deliberately never reassigns batchId; a code owned by another batch is not stolen.
-              update: { assayType: s.assayType, results, version: { increment: 1 } },
-              create: { batchId: snapshot.id, sampleCode: s.sampleCode, assayType: s.assayType, results },
-            });
+            try {
+              await tx.sample.upsert({
+                // Scoped to this batch, so another batch's sample is never overwritten. Prisma then
+                // reports P2025 (native upsert matched no row) or P2002 (emulated upsert tried to insert).
+                where: { sampleCode: s.sampleCode, batchId: snapshot.id },
+                update: { assayType: s.assayType, results, version: { increment: 1 } },
+                create: { batchId: snapshot.id, sampleCode: s.sampleCode, assayType: s.assayType, results },
+              });
+            } catch (err) {
+              if (err instanceof Prisma.PrismaClientKnownRequestError && (err.code === "P2025" || err.code === "P2002")) {
+                throw new SampleOwnershipError(s.sampleCode, snapshot.batchNumber);
+              }
+              throw err;
+            }
           }
         }
         return next;
@@ -70,14 +78,15 @@ export class PrismaBatchRepository implements BatchRepository {
     patch: JsonObject,
   ): Promise<BatchSnapshot> {
     const metadata: JsonObject = { ...snapshot.metadata, ...patch };
+    const updatedAt = new Date();
     const res = await db.sampleBatch.updateMany({
       where: { id: snapshot.id, version: snapshot.version },
-      data: { status: to, metadata: metadata as Prisma.InputJsonObject, version: { increment: 1 } },
+      data: { status: to, metadata: metadata as Prisma.InputJsonObject, version: { increment: 1 }, updatedAt },
     });
     if (res.count === 0) {
       throw new OccCollisionError(`Batch ${snapshot.batchNumber} moved past version ${snapshot.version}`);
     }
-    return { ...snapshot, status: to, metadata, version: snapshot.version + 1 };
+    return { ...snapshot, status: to, metadata, version: snapshot.version + 1, updatedAt };
   }
 }
 
@@ -87,10 +96,11 @@ function toSnapshot(row: {
   status: BatchStatus;
   version: number;
   metadata: Prisma.JsonValue;
+  updatedAt: Date;
 }): BatchSnapshot {
   const metadata =
     row.metadata !== null && typeof row.metadata === "object" && !Array.isArray(row.metadata)
       ? (row.metadata as JsonObject)
       : {};
-  return { id: row.id, batchNumber: row.batchNumber, status: row.status, version: row.version, metadata };
+  return { id: row.id, batchNumber: row.batchNumber, status: row.status, version: row.version, metadata, updatedAt: row.updatedAt };
 }

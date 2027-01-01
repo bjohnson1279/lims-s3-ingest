@@ -1,9 +1,9 @@
 import { Readable } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MockDlqHandler } from "../src/engine/dlqHandler";
 import { IngestWorker, type WorkerConfig } from "../src/engine/ingestWorker";
 import { deriveIdempotencyKey, type S3Notification } from "../src/ingestion/idempotency";
-import type { BatchSnapshot } from "../src/laboratory/batch";
+import type { BatchSnapshot, BatchStatus } from "../src/laboratory/batch";
 import { OccCollisionError } from "../src/shared/errors";
 import {
   MemoryBatchRepository,
@@ -26,6 +26,7 @@ interface Overrides<B> {
   ledger?: MemoryLedgerStore;
   objects?: MemoryObjectSource;
   config?: Partial<WorkerConfig>;
+  clock?: () => Date;
 }
 
 function harness<B extends MemoryBatchRepository = MemoryBatchRepository>(overrides: Overrides<B> = {}) {
@@ -184,66 +185,158 @@ describe("failure isolation", () => {
   });
 });
 
-/**
- * Confirmed bugs. `it.fails` passes while the bug exists and fails once it is fixed;
- * change it to `it` at that point.
- */
-describe("known bugs", () => {
-  it.fails("a malformed first sequencer does not block later events for the same object", async () => {
+describe("sequencer and download failures", () => {
+  it("rejects a malformed first sequencer without blocking later events for the object", async () => {
     const h = harness();
     h.objects.put(notif("1"), makePayload("BATCH-1"));
-    await h.worker.process(notif("not-hex")); // accepted unchecked, then stored as the watermark
 
-    expect((await h.worker.process(notif("10"))).kind).not.toBe("FAILED_DLQ");
+    expect(await h.worker.process(notif("not-hex"))).toMatchObject({
+      kind: "FAILED_DLQ",
+      reason: expect.stringContaining("InvalidSequencerError"),
+    });
+    expect(h.objects.fetches).toBe(0);
+    expect((await h.worker.process(notif("10"))).kind).toBe("COMPLETED");
   });
 
-  it.fails("the watermark ends at the newest of two overlapping events", async () => {
+  it.each([
+    ["the newer", "12", "10"],
+    ["the older", "10", "12"],
+  ])("keeps the newest watermark when %s of two overlapping events finishes last", async (_name, slow, fast) => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
-    class SlowNewerObject extends MemoryObjectSource {
+    class SlowObject extends MemoryObjectSource {
       override async getObjectStream(n: S3Notification): Promise<Readable> {
-        if (n.sequencer === "12") await gate;
+        if (n.sequencer === slow) await gate;
         return super.getObjectStream(n);
       }
     }
-    const objects = new SlowNewerObject();
-    const h = harness({ objects });
-    objects.put(notif("1"), makePayload("BATCH-1"));
-
-    const newer = h.worker.process(notif("12"));
-    await new Promise((r) => setImmediate(r)); // let it read the (empty) watermark first
-    await h.worker.process(notif("10"));
-    release();
-    await newer;
-
-    expect((await h.ledger.get("lims-raw:incoming/run.json"))?.lastSequencer).toBe("12");
-  });
-
-  it.fails.each(["PARSING", "VALIDATED"] as const)("a batch left %s by a crashed worker can still complete", async (status) => {
-    const h = harness();
-    const parsing = await h.batches.transition(await h.batches.createPending("BATCH-1", {}), "PARSING");
-    if (status === "VALIDATED") await h.batches.transition(parsing, "VALIDATED");
+    const h = harness({ objects: new SlowObject() });
     h.objects.put(notif("1"), makePayload("BATCH-1"));
 
-    await h.worker.process(notif("1")); // the redelivery after the crashed worker's lease expired
+    const last = h.worker.process(notif(slow));
+    await new Promise((r) => setImmediate(r)); // let it read the (empty) watermark first
+    await h.worker.process(notif(fast));
+    release();
+    await last;
 
-    expect((await h.batches.findByBatchNumber("BATCH-1"))?.status).toBe("COMPLETED");
+    expect((await h.ledger.get("lims-raw:incoming/run.json"))?.lastSequencer).toBe("12");
+    expect((await h.worker.process(notif("11"))).kind).toBe("STALE_DROPPED");
   });
 
-  it.fails("a dropped download is not reported as malformed JSON", async () => {
-    const objects = {
-      getObjectStream: async () =>
-        Readable.from(
+  it("reports a dropped download as a read failure, and the event can be replayed", async () => {
+    class FlakyObject extends MemoryObjectSource {
+      override async getObjectStream(n: S3Notification): Promise<Readable> {
+        if (this.fetches > 0) return super.getObjectStream(n);
+        this.fetches++;
+        return Readable.from(
           (async function* () {
             yield '{"batchNumber":"BATCH-1",';
             throw new Error("ECONNRESET");
           })(),
-        ),
-    };
-    const h = harness();
-    const worker = new IngestWorker({ ...h, objects });
+        );
+      }
+    }
+    const h = harness({ objects: new FlakyObject() });
+    h.objects.put(notif("1"), makePayload("BATCH-1"));
 
-    const out = await worker.process(notif("1"));
-    expect(out.kind === "FAILED_DLQ" && out.reason).not.toContain("Malformed JSON");
+    expect(await h.worker.process(notif("1"))).toMatchObject({
+      kind: "FAILED_DLQ",
+      reason: "ObjectReadError: Could not read object body: ECONNRESET",
+    });
+    expect((await h.worker.process(notif("1"))).kind).toBe("COMPLETED");
+  });
+});
+
+describe("sample ownership", () => {
+  it("fails a batch that reuses another batch's sample code and keeps the first results", async () => {
+    const h = harness();
+    h.objects.put(notif("1", "a.json"), makePayload("BATCH-A", ["S-1"]));
+    h.objects.put(notif("1", "b.json"), makePayload("BATCH-B", ["S-2", "S-1"]));
+    await h.worker.process(notif("1", "a.json"));
+
+    expect(await h.worker.process(notif("1", "b.json"))).toMatchObject({
+      kind: "FAILED_DLQ",
+      reason: expect.stringContaining('Sample "S-1" in batch BATCH-B already belongs to another batch'),
+    });
+    expect([...h.batches.samples.keys()]).toEqual(["S-1"]);
+    expect((await h.batches.findByBatchNumber("BATCH-B"))?.status).toBe("FAILED");
+  });
+});
+
+describe("workers that die or stall", () => {
+  /** Parks each write that would leave `status` until released, like a worker that stopped mid-batch. */
+  class StallingRepo extends MemoryBatchRepository {
+    readonly parked: (() => void)[] = [];
+    constructor(
+      private readonly status: BatchStatus,
+      private stalls: number,
+    ) {
+      super();
+    }
+    private async stall(s: BatchSnapshot): Promise<void> {
+      if (s.status === this.status && this.stalls-- > 0) await new Promise<void>((r) => this.parked.push(r));
+    }
+    override async transition(...args: Parameters<MemoryBatchRepository["transition"]>) {
+      await this.stall(args[0]);
+      return super.transition(...args);
+    }
+    override async commitSamples(...args: Parameters<MemoryBatchRepository["commitSamples"]>) {
+      await this.stall(args[0]);
+      return super.commitSamples(...args);
+    }
+  }
+
+  async function stalled(status: BatchStatus, stalls = 1) {
+    let offset = 0;
+    const clock = () => new Date(Date.now() + offset);
+    const h = harness({ batches: new StallingRepo(status, stalls), idempotency: new MemoryIdempotencyStore(clock), clock });
+    h.objects.put(notif("1"), makePayload("BATCH-1"));
+    const first = h.worker.process(notif("1"));
+    await vi.waitFor(() => expect(h.batches.parked).toHaveLength(1));
+    return { ...h, first, passLease: () => (offset += 60_001) };
+  }
+
+  it.each(["PARSING", "VALIDATED"] as const)("a redelivery finishes a batch left %s", async (status) => {
+    const h = await stalled(status);
+    expect((await h.worker.process(notif("1"))).kind).toBe("IN_FLIGHT");
+
+    h.passLease();
+    await h.worker.process(notif("1"));
+    expect((await h.batches.findByBatchNumber("BATCH-1"))?.status).toBe("COMPLETED");
+    expect(h.batches.samples.size).toBe(3);
+    expect(h.dlq.entries).toHaveLength(0);
+
+    // The first worker was only slow: waking up must not undo anything.
+    const { version } = (await h.batches.findByBatchNumber("BATCH-1"))!;
+    h.batches.parked[0]!();
+    expect((await h.first).kind).toBe("FAILED_DLQ");
+    expect(await h.batches.findByBatchNumber("BATCH-1")).toMatchObject({ status: "COMPLETED", version });
+  });
+
+  it.each(["PARSING", "VALIDATED"] as const)("another upload takes over a %s batch only after the lease window", async (status) => {
+    const h = await stalled(status);
+    h.objects.put(notif("2", "second.json"), makePayload("BATCH-1"));
+    await h.worker.process(notif("2", "second.json"));
+    expect((await h.batches.findByBatchNumber("BATCH-1"))?.status).toBe(status);
+
+    h.passLease();
+    await h.worker.process(notif("3", "second.json"));
+    expect((await h.batches.findByBatchNumber("BATCH-1"))?.status).toBe("COMPLETED");
+  });
+
+  it("a slow worker leaves the batch alone while its replacement is still working", async () => {
+    const h = await stalled("PARSING", 3); // first worker's commit, then the takeover and its commit
+    h.passLease();
+    const second = h.worker.process(notif("1"));
+    await vi.waitFor(() => expect(h.batches.parked).toHaveLength(2));
+    h.batches.parked[1]!();
+    await vi.waitFor(() => expect(h.batches.parked).toHaveLength(3));
+
+    h.batches.parked[0]!();
+    expect(await h.first).toMatchObject({ kind: "FAILED_DLQ", reason: expect.stringContaining("BatchTakenOverError") });
+    expect((await h.batches.findByBatchNumber("BATCH-1"))?.status).toBe("PARSING");
+
+    h.batches.parked[2]!();
+    expect((await second).kind).toBe("COMPLETED");
   });
 });

@@ -1,4 +1,5 @@
-import { isNewerThanWatermark } from "../ingestion/sequencer";
+import { randomUUID } from "node:crypto";
+import { isNewerThanWatermark, parseS3Sequencer } from "../ingestion/sequencer";
 import { deriveIdempotencyKey, type IdempotencyStore, type S3Notification } from "../ingestion/idempotency";
 import { ledgerKey, type LedgerStore } from "../ingestion/ledger";
 import type { ObjectSource } from "../ingestion/objectSource";
@@ -6,7 +7,9 @@ import { parseIngestionPayload } from "../ingestion/streamParser";
 import { isClaimable, type BatchRepository, type BatchSnapshot, type BatchStatus } from "../laboratory/batch";
 import {
   BatchBusyError,
+  BatchTakenOverError,
   InvalidTransitionError,
+  OccCollisionError,
   OccExhaustedError,
   PayloadValidationError,
   RetryableConcurrencyError,
@@ -59,7 +62,14 @@ export type IngestOutcome =
 interface RunContext {
   /** Set only after WE won the PENDING/FAILED -> PARSING OCC write. Gates failure cleanup. */
   owned: BatchSnapshot | null;
+  /** Stored on the batch when claiming it, so a worker that was taken over can tell it lost ownership. */
+  readonly claimId: string;
 }
+
+const ingestionField = (batch: BatchSnapshot, field: "eventKey" | "claimId"): JsonValue | undefined => {
+  const ingestion = batch.metadata["ingestion"];
+  return typeof ingestion === "object" && ingestion !== null && !Array.isArray(ingestion) ? ingestion[field] : undefined;
+};
 
 export class IngestWorker {
   private readonly cfg: WorkerConfig;
@@ -82,7 +92,7 @@ export class IngestWorker {
     if (lease.state === "COMPLETED") return { kind: "DUPLICATE_REPLAY", cached: lease.responseData };
     if (lease.state === "IN_PROGRESS") return { kind: "IN_FLIGHT", lockedUntil: lease.lockedUntil };
 
-    const ctx: RunContext = { owned: null };
+    const ctx: RunContext = { owned: null, claimId: randomUUID() };
     try {
       return await this.run(n, idemKey, ctx);
     } catch (err) {
@@ -91,6 +101,7 @@ export class IngestWorker {
   }
 
   private async run(n: S3Notification, idemKey: string, ctx: RunContext): Promise<IngestOutcome> {
+    parseS3Sequencer(n.sequencer); // reject before it can be stored as the watermark
     const wmKey = ledgerKey(n.bucket, n.key);
 
     // 2. Sequencer guard (read side). The watermark only advances at the end, so a crash
@@ -112,10 +123,23 @@ export class IngestWorker {
       const batch =
         (await this.deps.batches.findByBatchNumber(batchNumber)) ??
         (await this.deps.batches.createPending(batchNumber, {}));
-      if (batch.status === "PARSING") throw new BatchBusyError(`Batch ${batchNumber} is being parsed by another worker`);
-      if (!isClaimable(batch.status)) return { skipped: batch, owned: null };
+      const abandoned = this.isAbandoned(batch, idemKey);
+      if (batch.status === "PARSING" && !abandoned) {
+        throw new BatchBusyError(`Batch ${batchNumber} is being parsed by another worker`);
+      }
+      if (batch.status === "VALIDATED" && abandoned) {
+        // The samples are already committed; only the last step is missing.
+        return { skipped: await this.complete(batch), owned: null };
+      }
+      if (batch.status !== "PARSING" && !isClaimable(batch.status)) return { skipped: batch, owned: null };
       const owned = await this.deps.batches.transition(batch, "PARSING", {
-        ingestion: { sourceInstrument: payload.sourceInstrument, sourceTimestamp: payload.timestamp, s3Key: n.key },
+        ingestion: {
+          sourceInstrument: payload.sourceInstrument,
+          sourceTimestamp: payload.timestamp,
+          s3Key: n.key,
+          eventKey: idemKey,
+          claimId: ctx.claimId,
+        },
       });
       return { skipped: null, owned };
     });
@@ -140,9 +164,7 @@ export class IngestWorker {
 
     // 6. VALIDATED -> COMPLETED, then advance watermark and release the lease (cache response).
     const done = await this.withOccRetry((attempt) =>
-      this.refreshOwned(ctx, "VALIDATED", attempt).then((snap) =>
-        this.deps.batches.transition(snap, "COMPLETED", { completedAt: this.now().toISOString() }),
-      ),
+      this.refreshOwned(ctx, "VALIDATED", attempt).then((snap) => this.complete(snap)),
     );
     ctx.owned = done;
     await this.finish(n, idemKey, wmKey, watermark, {
@@ -155,6 +177,22 @@ export class IngestWorker {
     return { kind: "COMPLETED", batchId: done.id, batchNumber, sampleCount: payload.samples.length };
   }
 
+  private complete(batch: BatchSnapshot): Promise<BatchSnapshot> {
+    return this.deps.batches.transition(batch, "COMPLETED", { completedAt: this.now().toISOString() });
+  }
+
+  /**
+   * True when the worker that left the batch in PARSING/VALIDATED is gone. Either it was handling
+   * this same event, whose lease we now hold, or the batch has not moved for a whole lease window.
+   * A worker that was merely slow is fenced off by the version check and its claimId.
+   */
+  private isAbandoned(batch: BatchSnapshot, idemKey: string): boolean {
+    return (
+      ingestionField(batch, "eventKey") === idemKey ||
+      this.now().getTime() - batch.updatedAt.getTime() > this.cfg.leaseMs
+    );
+  }
+
   /** Advances the sequencer watermark (CAS), then marks the lease COMPLETED with the cached response. */
   private async finish(
     n: S3Notification,
@@ -163,11 +201,17 @@ export class IngestWorker {
     previousWatermark: string | null,
     response: JsonObject,
   ): Promise<void> {
-    // A lost CAS means a newer event already advanced the watermark; that is fine.
-    await this.deps.ledger.advance(
-      { s3Key: wmKey, lastSequencer: n.sequencer, eTag: n.eTag, status: String(response["status"]) },
-      previousWatermark,
-    );
+    // A lost CAS may have been lost to an OLDER event, so re-read and only stop at a newer watermark.
+    await this.withOccRetry(async (attempt) => {
+      const current =
+        attempt === 0 ? previousWatermark : ((await this.deps.ledger.get(wmKey))?.lastSequencer ?? null);
+      if (!isNewerThanWatermark(n.sequencer, current)) return;
+      const advanced = await this.deps.ledger.advance(
+        { s3Key: wmKey, lastSequencer: n.sequencer, eTag: n.eTag, status: String(response["status"]) },
+        current,
+      );
+      if (!advanced) throw new OccCollisionError(`Watermark of ${wmKey} moved past ${current ?? "(none)"}`);
+    });
     await this.deps.idempotency.complete(idemKey, response);
   }
 
@@ -179,6 +223,9 @@ export class IngestWorker {
     const fresh = await this.deps.batches.findByBatchNumber(owned.batchNumber);
     if (fresh === null || fresh.id !== owned.id || fresh.status !== expected) {
       throw new InvalidTransitionError(fresh?.status ?? "MISSING", expected);
+    }
+    if (ingestionField(fresh, "claimId") !== ctx.claimId) {
+      throw new BatchTakenOverError(owned.batchNumber);
     }
     return fresh;
   }
@@ -223,8 +270,8 @@ export class IngestWorker {
 
     try {
       if (ctx.owned !== null) {
-        // We hold PARSING/VALIDATED: the only legitimate writer, so FAILED is safe to force.
-        await this.quarantine(ctx.owned.batchNumber, ["PARSING", "VALIDATED"], failure, false);
+        // Only while our claim still stands; a worker that took the batch over is left alone.
+        await this.quarantine(ctx.owned.batchNumber, ["PARSING", "VALIDATED"], failure, false, ctx.claimId);
       } else if (error instanceof PayloadValidationError && batchNumber !== undefined) {
         // Never downgrade a batch that has other (good) data: only touch untouched PENDING rows.
         await this.quarantine(batchNumber, ["PENDING_INGESTION"], failure, true);
@@ -257,11 +304,13 @@ export class IngestWorker {
     fromStates: readonly BatchStatus[],
     failure: JsonObject,
     createIfMissing: boolean,
+    claimId?: string,
   ): Promise<void> {
     await this.withOccRetry(async () => {
       let batch = await this.deps.batches.findByBatchNumber(batchNumber);
       if (batch === null && createIfMissing) batch = await this.deps.batches.createPending(batchNumber, {});
       if (batch === null || !fromStates.includes(batch.status)) return;
+      if (claimId !== undefined && ingestionField(batch, "claimId") !== claimId) return;
       await this.deps.batches.transition(batch, "FAILED", failure);
     });
   }

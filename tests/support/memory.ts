@@ -4,13 +4,14 @@ import type { LedgerEntry, LedgerStore } from "../../src/ingestion/ledger";
 import type { ObjectSource } from "../../src/ingestion/objectSource";
 import type { SampleInput } from "../../src/ingestion/validator";
 import { assertTransition, type BatchRepository, type BatchSnapshot, type BatchStatus } from "../../src/laboratory/batch";
-import { OccCollisionError } from "../../src/shared/errors";
+import { OccCollisionError, SampleOwnershipError } from "../../src/shared/errors";
 import type { JsonObject, JsonValue } from "../../src/shared/json";
 
 /** In-memory batch repo with the exact OCC contract of the Prisma one (compare version, bump, else collide). */
 export class MemoryBatchRepository implements BatchRepository {
   private readonly rows = new Map<string, BatchSnapshot>();
   readonly samples = new Map<string, SampleInput>();
+  private readonly owners = new Map<string, string>();
   collisions = 0;
   writes = 0;
   private seq = 0;
@@ -29,6 +30,7 @@ export class MemoryBatchRepository implements BatchRepository {
       status: "PENDING_INGESTION",
       version: 1,
       metadata,
+      updatedAt: new Date(),
     };
     this.rows.set(batchNumber, row);
     this.writes++;
@@ -47,9 +49,13 @@ export class MemoryBatchRepository implements BatchRepository {
     patch: JsonObject = {},
   ): Promise<BatchSnapshot> {
     assertTransition(s.status, to);
+    const row = this.rows.get(s.batchNumber);
+    const foreign = samples.find((x) => (this.owners.get(x.sampleCode) ?? s.id) !== s.id);
+    if (foreign && row?.version === s.version) throw new SampleOwnershipError(foreign.sampleCode, s.batchNumber);
     const next = this.occ(s, to, patch); // throws before any sample is written
     for (const sample of samples) {
       this.samples.set(sample.sampleCode, sample);
+      this.owners.set(sample.sampleCode, s.id);
       this.writes++;
     }
     return next;
@@ -66,6 +72,7 @@ export class MemoryBatchRepository implements BatchRepository {
       status: to,
       version: row.version + 1,
       metadata: { ...row.metadata, ...patch },
+      updatedAt: new Date(),
     };
     this.rows.set(s.batchNumber, next);
     this.writes++;

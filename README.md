@@ -19,11 +19,14 @@ Processes high-volume S3 object creation notifications delivered via SQS, enforc
 3. **Out-of-Order Sequencer Protection**:
    - Safely parses S3 `sequencer` hex strings using `BigInt("0x" + sequencer)` to prevent lexicographical sorting bugs across varying string lengths.
    - Drops stale notifications with sequencer values $\le$ the recorded watermark for that key.
+   - Rejects malformed sequencers before they can be stored, and keeps the newest watermark when events overlap.
 
 4. **Lock-Free Optimistic Concurrency Control (OCC)**:
    - Zero pessimistic row locks (`SELECT ... FOR UPDATE`).
    - Mutations on `SampleBatch` enforce `WHERE id = ? AND version = ?` with `version = version + 1`.
    - Collision triggers bounded retries (max 3) with exponential backoff and full jitter.
+   - A batch left in `PARSING` or `VALIDATED` by a dead worker is taken over when its event is redelivered, or by any event once it has not moved for a full lease window. A claim ID stops the old worker from writing if it wakes up.
+   - A sample code belongs to one batch. Another batch that reuses it fails as a whole instead of overwriting the results.
 
 5. **Streaming Payload Parsing**:
    - `stream-json` SAX-style tokenizer feeds incremental Zod parsing. Holds only one sample object in memory at a time, protecting the runtime from OOM spikes under large payloads.
