@@ -11,6 +11,7 @@
     "prisma:generate": "prisma generate",
     "prisma:validate": "prisma validate",
     "typecheck": "tsc --noEmit",
+    "lint": "biome lint",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage"
   },
@@ -20,6 +21,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
     "@types/node": "^24.0.0",
     "@vitest/coverage-v8": "^4.1.12",
     "prisma": "^6.0.0",

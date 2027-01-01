@@ -14,36 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: Run Tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: lims
-          POSTGRES_PASSWORD: lims
-          POSTGRES_DB: lims
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U lims -d lims"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      # The Postgres integration tests are skipped when this is unset.
-      DATABASE_URL: postgresql://lims:lims@localhost:5432/lims?schema=public
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-      - run: npm ci
-      - run: npx prisma generate
-      - run: npm run prisma:validate
-      - run: npm run typecheck
-      - run: npx prisma migrate deploy
-      - run: npm run test:coverage
+  ci:
+    uses: bjohnson1279/ci-workflows/.github/workflows/node-ci.yml@v1
+    with:
+      postgres: true
+      setup-command: npx prisma generate && npm run prisma:validate && npx prisma migrate deploy
+      docker: true
