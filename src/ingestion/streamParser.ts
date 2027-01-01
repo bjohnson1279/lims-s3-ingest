@@ -1,6 +1,6 @@
 import { Transform, pipeline, type Readable, type TransformCallback } from "node:stream";
-import { parser } from "stream-json";
-import Assembler from "stream-json/Assembler";
+import Assembler from "stream-json/assembler.js";
+import parser, { type Token } from "stream-json/parser.js";
 import { ObjectReadError, PayloadValidationError } from "../shared/errors";
 import {
   MAX_SAMPLES_PER_BATCH,
@@ -20,11 +20,6 @@ export const DEFAULT_STREAM_LIMITS: StreamLimits = {
   maxBytes: 64 * 1024 * 1024,
   maxSamples: MAX_SAMPLES_PER_BATCH,
 };
-
-interface Token {
-  name: string;
-  value?: string;
-}
 
 /** Aborts the pipeline as soon as the byte budget is blown, instead of after buffering. */
 class ByteLimit extends Transform {
@@ -72,10 +67,11 @@ export async function parseIngestionPayload(
   limits: StreamLimits = DEFAULT_STREAM_LIMITS,
 ): Promise<IngestionPayload> {
   // streamKeys/streamValues=false => only packed tokens (keyValue, stringValue, ...) are emitted.
-  const tokenizer = parser({ streamKeys: false, streamValues: false });
+  const tokenizer = parser.asStream({ streamKeys: false, streamValues: false });
   pipeline(readBody(source), new ByteLimit(limits.maxBytes), tokenizer, () => undefined);
 
-  const header: Record<string, unknown> = {};
+  // No prototype: a "__proto__" key is stored like any other, so the strict schema rejects it.
+  const header: Record<string, unknown> = Object.create(null);
   const samples: SampleInput[] = [];
   const seenCodes = new Set<string>();
   let sawSamples = false;
@@ -143,7 +139,7 @@ export async function parseIngestionPayload(
         continue;
       }
       if (token.name === "keyValue") {
-        key = String(token.value);
+        key = token.value;
       } else if (token.name === "endObject") {
         depth = 0;
       } else if (key === "samples" && token.name === "startArray") {
