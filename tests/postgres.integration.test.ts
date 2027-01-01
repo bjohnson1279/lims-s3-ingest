@@ -5,6 +5,7 @@ import { IngestWorker } from "../src/engine/ingestWorker";
 import { PrismaIdempotencyStore, type S3Notification } from "../src/ingestion/idempotency";
 import { PrismaLedgerStore } from "../src/ingestion/ledger";
 import { PrismaBatchRepository } from "../src/laboratory/prismaBatchRepository";
+import { InvalidTransitionError, OccCollisionError } from "../src/shared/errors";
 import { MemoryObjectSource, makePayload } from "./support/memory";
 
 /** Runs only when DATABASE_URL points at a migrated Postgres (docker compose provides one). */
@@ -97,5 +98,84 @@ describe.skipIf(!enabled)("Postgres integration", () => {
     expect(batch.metadata).toHaveProperty("failure");
     expect(dlq.entries).toHaveLength(1);
   });
-});
 
+  describe("PrismaBatchRepository", () => {
+    const repo = new PrismaBatchRepository(prisma);
+    const row = (sampleCode: string, results: Record<string, string | number> = { ct: 1 }) => ({
+      sampleCode,
+      assayType: "PCR",
+      results,
+    });
+    const claim = async (batchNumber: string) => repo.transition(await repo.createPending(batchNumber, {}), "PARSING");
+
+    it("concurrent creation of one batch number yields a single row", async () => {
+      const made = await Promise.all(Array.from({ length: 5 }, () => repo.createPending("BATCH-NEW", {})));
+      expect(new Set(made.map((b) => b.id)).size).toBe(1);
+      expect(await prisma.sampleBatch.count()).toBe(1);
+    });
+
+    it("commits more samples than one chunk and merges metadata", async () => {
+      const batch = await claim("BATCH-BIG");
+      const rows = Array.from({ length: 450 }, (_, i) => row(`S-${i}`));
+      const next = await repo.commitSamples({ ...batch, metadata: { a: 1 } }, rows, "VALIDATED", { b: 2 });
+
+      expect(next).toMatchObject({ status: "VALIDATED", version: batch.version + 1, metadata: { a: 1, b: 2 } });
+      expect(await repo.findByBatchNumber("BATCH-BIG")).toEqual(next);
+      expect(await prisma.sample.count({ where: { batchId: batch.id } })).toBe(450);
+    });
+
+    it("rolls back the samples and the status when one sample cannot be stored", async () => {
+      const batch = await claim("BATCH-ROLLBACK");
+      const rows = [row("S-1"), row("S-2", { note: "\u0000" })]; // Postgres jsonb rejects NUL
+
+      await expect(repo.commitSamples(batch, rows, "VALIDATED")).rejects.toThrow();
+
+      expect(await prisma.sample.count()).toBe(0);
+      expect(await repo.findByBatchNumber("BATCH-ROLLBACK")).toEqual(batch);
+    });
+
+    it("rejects a stale snapshot without writing samples", async () => {
+      const stale = await claim("BATCH-STALE");
+      await repo.transition(stale, "FAILED");
+
+      await expect(repo.commitSamples(stale, [row("S-1")], "VALIDATED")).rejects.toThrow(OccCollisionError);
+      expect(await prisma.sample.count()).toBe(0);
+    });
+
+    it("rejects an illegal transition", async () => {
+      const batch = await repo.createPending("BATCH-ILLEGAL", {});
+      await expect(repo.transition(batch, "COMPLETED")).rejects.toThrow(InvalidTransitionError);
+    });
+
+    // Known bug: see the note in ingestWorker.failures.test.ts about `it.fails`.
+    it.fails("does not overwrite results of a sample that belongs to another batch", async () => {
+      await repo.commitSamples(await claim("BATCH-A"), [row("SHARED", { ct: 1 })], "VALIDATED");
+      await repo.commitSamples(await claim("BATCH-B"), [row("SHARED", { ct: 99 })], "VALIDATED").catch(() => undefined);
+
+      const stored = await prisma.sample.findUniqueOrThrow({ where: { sampleCode: "SHARED" } });
+      expect(stored.results).toEqual({ ct: 1 });
+    });
+  });
+
+  describe("PrismaLedgerStore", () => {
+    const ledger = new PrismaLedgerStore(prisma);
+    const entry = (lastSequencer: string) => ({ s3Key: "b:k", lastSequencer, eTag: `e${lastSequencer}`, status: "COMPLETED" });
+
+    it("only moves the watermark for the caller that saw its current value", async () => {
+      expect(await ledger.get("b:k")).toBeNull();
+      expect(await ledger.advance(entry("1"), null)).toBe(true);
+      expect(await ledger.advance(entry("2"), null)).toBe(false);
+      expect(await ledger.advance(entry("3"), "1")).toBe(true);
+      expect(await ledger.advance(entry("4"), "1")).toBe(false);
+      expect(await ledger.get("b:k")).toEqual(entry("3"));
+    });
+  });
+
+  it("a worker that lost its lease cannot overwrite the finished result", async () => {
+    await idempotency.acquire("k3", 60_000);
+    await idempotency.complete("k3", { winner: true });
+    await idempotency.complete("k3", { winner: false });
+    await idempotency.fail("k3", "late failure");
+    expect(await idempotency.acquire("k3", 60_000)).toEqual({ state: "COMPLETED", responseData: { winner: true } });
+  });
+});
